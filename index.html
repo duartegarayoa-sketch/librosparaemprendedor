@@ -962,6 +962,67 @@ function normalize(book, rowIndex){
   };
 }
 
+/* ---------- Lectura de la planilla: 3 caminos (así una caída de un servicio no vacía la tienda) ---------- */
+function conTimeout(ms){ const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal; }
+
+async function leerViaOpensheet(nombre){
+  const url = `https://opensheet.elk.sh/${CONFIG.SHEET_ID}/${encodeURIComponent(nombre)}`;
+  const res = await fetch(url, { signal: conTimeout(8000) });
+  if(!res.ok) throw new Error("opensheet " + res.status);
+  const data = await res.json();
+  if(!Array.isArray(data)) throw new Error("opensheet respuesta inválida");
+  return data;
+}
+
+// Respaldo: lectura directa de Google Sheets (la planilla es pública por link).
+function leerViaGoogle(nombre){
+  return new Promise((resolve, reject) => {
+    const cb = '__gviz_' + Math.random().toString(36).slice(2);
+    const s = document.createElement('script');
+    const limpiar = () => { clearTimeout(t); try{ delete window[cb]; }catch(e){ window[cb] = undefined; } s.remove(); };
+    const t = setTimeout(() => { limpiar(); reject(new Error("google timeout")); }, 10000);
+    window[cb] = function(r){
+      limpiar();
+      try{
+        if(!r || r.status !== 'ok') throw new Error("google respuesta inválida");
+        const cols = r.table.cols.map(c => c.label || '');
+        resolve(r.table.rows.map(row => {
+          const o = {};
+          cols.forEach((label, i) => {
+            if(!label) return;
+            const cell = row.c && row.c[i];
+            o[label] = cell == null ? '' : (cell.f != null ? String(cell.f) : (cell.v == null ? '' : String(cell.v)));
+          });
+          return o;
+        }));
+      }catch(e){ reject(e); }
+    };
+    s.onerror = () => { limpiar(); reject(new Error("google no respondió")); };
+    s.src = `https://docs.google.com/spreadsheets/d/${CONFIG.SHEET_ID}/gviz/tq?tqx=out:json;responseHandler:${cb}&sheet=${encodeURIComponent(nombre)}&headers=1`;
+    document.head.appendChild(s);
+  });
+}
+
+async function leerPestana(nombre){
+  const claveCache = 'lpe_cache_' + nombre;
+  let datos = null;
+  try{ datos = await leerViaOpensheet(nombre); }
+  catch(e1){
+    console.warn("opensheet falló:", e1.message);
+    try{ datos = await leerViaGoogle(nombre); }
+    catch(e2){
+      console.warn("Google falló:", e2.message);
+      try{
+        const guardado = JSON.parse(localStorage.getItem(claveCache) || "null");
+        if(guardado && Array.isArray(guardado.datos)) return guardado.datos; // última copia buena de este navegador
+      }catch(e3){}
+      throw new Error("No se pudo leer la pestaña " + nombre);
+    }
+  }
+  try{ localStorage.setItem(claveCache, JSON.stringify({ t: Date.now(), datos: datos })); }catch(e){}
+  return datos;
+}
+
 async function loadBooks(){
   if(!CONFIG.SHEET_ID){
     ALL_BOOKS = SAMPLE_BOOKS.map((b, i) => normalize(b, i));
@@ -969,14 +1030,13 @@ async function loadBooks(){
     return;
   }
   try{
-    const url = `https://opensheet.elk.sh/${CONFIG.SHEET_ID}/${encodeURIComponent(CONFIG.SHEET_NAME)}`;
-    const res = await fetch(url);
-    if(!res.ok) throw new Error("No se pudo leer la planilla");
-    const data = await res.json();
+    const data = await leerPestana(CONFIG.SHEET_NAME);
     ALL_BOOKS = data.map((b, i) => normalize(b, i));
   }catch(e){
     console.error(e);
-    ALL_BOOKS = SAMPLE_BOOKS.map((b, i) => normalize(b, i));
+    const g = document.getElementById('grid');
+    if(g) g.innerHTML = '<div class="loading">No pudimos cargar el catálogo en este momento.<br><br><button type="button" onclick="location.reload()" style="padding:10px 18px;border-radius:10px;border:1px solid #f0a93a;background:transparent;color:#f0a93a;font-weight:700;cursor:pointer;">Reintentar</button></div>';
+    return;
   }
   afterBooksLoaded();
 }
@@ -1003,10 +1063,7 @@ function normalizeCombo(c, idx){
 async function loadCombos(){
   if(!CONFIG.SHEET_ID || !CONFIG.COMBOS_SHEET_NAME){ ALL_COMBOS = []; renderCombos(); return; }
   try{
-    const url = `https://opensheet.elk.sh/${CONFIG.SHEET_ID}/${encodeURIComponent(CONFIG.COMBOS_SHEET_NAME)}`;
-    const res = await fetch(url);
-    if(!res.ok) throw new Error("Pestaña de combos no encontrada todavía");
-    const data = await res.json();
+    const data = await leerPestana(CONFIG.COMBOS_SHEET_NAME);
     ALL_COMBOS = data.map((c, i) => normalizeCombo(c, i)).filter(c => c.nombre && c.estado.toLowerCase() !== 'oculto');
   }catch(e){
     console.warn("Combos no disponibles:", e.message);
@@ -1032,10 +1089,7 @@ function normalizeResena(r, idx){
 async function loadResenas(){
   if(!CONFIG.SHEET_ID || !CONFIG.RESENAS_SHEET_NAME){ ALL_RESENAS = []; renderResenasGlobal(); return; }
   try{
-    const url = `https://opensheet.elk.sh/${CONFIG.SHEET_ID}/${encodeURIComponent(CONFIG.RESENAS_SHEET_NAME)}`;
-    const res = await fetch(url);
-    if(!res.ok) throw new Error("Pestaña de reseñas no encontrada todavía");
-    const data = await res.json();
+    const data = await leerPestana(CONFIG.RESENAS_SHEET_NAME);
     ALL_RESENAS = data.map((r, i) => normalizeResena(r, i)).filter(r => r.texto);
   }catch(e){
     console.warn("Reseñas no disponibles:", e.message);
